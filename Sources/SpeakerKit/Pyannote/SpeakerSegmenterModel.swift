@@ -123,6 +123,31 @@ public class SpeakerSegmenterModel: @unchecked Sendable {
         outputContinuation: AsyncStream<SpeakerSegmenterOutput>.Continuation,
         windowPadding: Int = 0
     ) async throws {
+        try await predict(
+            audio: .array(audioArray[...]),
+            outputContinuation: outputContinuation,
+            windowPadding: windowPadding,
+            budget: nil
+        )
+    }
+
+    /// Segments `audio`, yielding one output per chunk to `outputContinuation`.
+    ///
+    /// Chunks are cut one at a time, as the workers are ready for them (see
+    /// ``SegmenterChunker``), by a single producer task, so a streamed source is
+    /// read in order. With a `budget`, the producer takes a slot before it cuts
+    /// a chunk, and the consumer of `outputContinuation` gives the slot back, so
+    /// the outputs waiting for that consumer are bounded too.
+    ///
+    /// - Returns: How many samples the audio had. A streamed source only knows
+    ///   that once it has ended.
+    @discardableResult
+    func predict(
+        audio: SegmenterAudio,
+        outputContinuation: AsyncStream<SpeakerSegmenterOutput>.Continuation,
+        windowPadding: Int = 0,
+        budget: ChunkBudget?
+    ) async throws -> Int {
         defer { outputContinuation.finish() }
 
         guard let model else {
@@ -135,35 +160,37 @@ public class SpeakerSegmenterModel: @unchecked Sendable {
             Logging.debug(String(format: "[SpeakerKit] Total segmenter model inference time: %.2f ms", totalTime))
         }
 
-        var chunkEndIndex = 0
-        let audioArrayCount = audioArray.count
-        let maxIndex = audioArrayCount - windowPadding
-
         let maxChunkLength = Int(Self.chunkLengthInSeconds) * sampleRate
-
-        var chunks: [(index: Int, waveform: [Float])] = []
-        var chunkIndex = 0
         let chunkStrideOffset = useFullRedundancy ? modelChunkStrideOffset : 0
-        while chunkEndIndex < maxIndex {
-            let chunkStartIndex = max(chunkEndIndex - chunkStrideOffset, 0)
-            chunkEndIndex = min(chunkStartIndex + maxChunkLength, audioArrayCount)
-            let chunk = Array(audioArray[chunkStartIndex..<chunkEndIndex])
-            chunks.append((index: chunkIndex, waveform: chunk))
-            chunkIndex += 1
-        }
-        Logging.debug("[SpeakerSegmenter] split \(audioArrayCount) into \(chunkIndex) chunks with stride offset \(chunkStrideOffset)")
-
-        let chunkStream = AsyncStream<(index: Int, waveform: [Float])> { continuation in
-            for chunk in chunks {
-                continuation.yield(chunk)
-            }
-            continuation.finish()
-        }
+        let chunker = SegmenterChunker(
+            audio: audio,
+            chunkLength: maxChunkLength,
+            strideOffset: chunkStrideOffset,
+            windowPadding: windowPadding
+        )
+        let (chunkStream, chunkContinuation) = AsyncStream.makeStream(of: (index: Int, waveform: [Float]).self)
 
         let modelSampleRate = modelSampleRate
         let workerCount = max(1, concurrentWorkers)
 
-        await withTaskGroup(of: Void.self) { taskGroup in
+        try await withThrowingTaskGroup(of: Void.self) { taskGroup in
+            taskGroup.addTask {
+                defer { chunkContinuation.finish() }
+                var slots = budget?.slots.makeAsyncIterator()
+                while true {
+                    // A slot only comes back as nil when this task is cancelled.
+                    if budget != nil, await slots?.next() == nil {
+                        throw CancellationError()
+                    }
+                    guard let chunk = try await chunker.next() else {
+                        budget?.release()
+                        break
+                    }
+                    chunkContinuation.yield(chunk)
+                }
+                Logging.debug("[SpeakerSegmenter] split \(chunker.sampleCount) into \(chunker.chunkCount) chunks with stride offset \(chunkStrideOffset)")
+            }
+
             let sampleRateFloat = Float(sampleRate)
             let chunkStride = Int(Float(maxChunkLength - chunkStrideOffset) / sampleRateFloat)
             for workerID in 0..<workerCount {
@@ -213,7 +240,10 @@ public class SpeakerSegmenterModel: @unchecked Sendable {
                     Logging.debug("[SpeakerSegmenter][\(workerID)] all chunks finished.")
                 }
             }
+
+            try await taskGroup.waitForAll()
         }
+        return chunker.sampleCount
     }
 
     func maxChunks(for audioLength: Int) -> Int {
