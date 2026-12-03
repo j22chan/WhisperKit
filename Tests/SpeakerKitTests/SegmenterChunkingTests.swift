@@ -2,6 +2,7 @@
 //  Copyright © 2026 Argmax, Inc. All rights reserved.
 
 import XCTest
+import WhisperKit
 @testable import SpeakerKit
 
 /// The segmenter's output can only stay the same if its chunks do, so these pin
@@ -99,6 +100,50 @@ final class SegmenterChunkingTests: XCTestCase {
         } catch is ReadFailed {}
     }
 
+    /// `concurrentEmbedderWorkers: 0` would leave nobody to give budget slots back, and diarization would never
+    /// finish, so the diarizer runs at least one embedder. Checked with a deadline rather than awaited, because the
+    /// hang would be inside the diarizer's own task, which cancelling this one doesn't reach.
+    func testZeroEmbedderWorkersStillFinish() async throws {
+        guard let url = Bundle.module.url(forResource: "VADAudio", withExtension: "wav") else {
+            throw XCTSkip("Audio file VADAudio.wav not found in test bundle")
+        }
+        let clip = AudioProcessor.convertBufferToArray(buffer: try AudioProcessor.loadAudio(fromPath: url.path))
+        // About 3 minutes, so there are more chunks than the budget has slots.
+        let audioArray = Array(repeating: clip, count: 7).flatMap { $0 }
+        let reference = try await SpeakerKit().diarize(audioArray: audioArray)
+
+        let config = PyannoteConfig()
+        config.concurrentEmbedderWorkers = 0
+        let speakerKit = try await SpeakerKit(config)
+
+        let fromArray = try await value(of: Task { try await speakerKit.diarize(audioArray: audioArray) }, within: 60)
+        let fromStream = try await value(of: Task { [samples = stream(audioArray, sliceSize: 21_845)] in
+            try await speakerKit.diarize(expectedSampleCount: audioArray.count, nextSamples: samples)
+        }, within: 60)
+
+        func describe(_ result: DiarizationResult?) -> [String]? {
+            result?.segments.map { "\($0.speaker) \($0.startFrame) \($0.endFrame)" }
+        }
+        XCTAssertNotNil(fromArray, "diarize(audioArray:) didn't finish with zero embedder workers")
+        XCTAssertNotNil(fromStream, "streamed diarize didn't finish with zero embedder workers")
+        XCTAssertEqual(describe(fromArray), describe(reference))
+        XCTAssertEqual(describe(fromStream), describe(reference))
+    }
+
+    /// The task's value, or nil if it hasn't finished within `seconds` (the task is then left running).
+    private func value<T: Sendable>(of task: Task<T, Error>, within seconds: TimeInterval) async throws -> T? {
+        let box = ResultBox<T>()
+        Task { await box.set(await task.result) }
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if let result = await box.result {
+                return try result.get()
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return nil
+    }
+
     func testTheBudgetHandsOutOnlyItsSlotsUntilOneComesBack() async throws {
         let budget = ChunkBudget(slots: 2)
         var slots = budget.slots.makeAsyncIterator()
@@ -129,5 +174,13 @@ final class SegmenterChunkingTests: XCTestCase {
         waiter.cancel()
         let slot = await waiter.value
         XCTAssertNil(slot, "a cancelled taker must stop waiting, or the segmenter could hang on cancel")
+    }
+}
+
+private actor ResultBox<T: Sendable> {
+    private(set) var result: Result<T, Error>?
+
+    func set(_ result: Result<T, Error>) {
+        self.result = result
     }
 }

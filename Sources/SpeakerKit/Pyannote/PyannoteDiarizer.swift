@@ -230,7 +230,9 @@ actor PyannoteDiarizerActor {
                 let expectedChunks = max(1, segmenterModel.maxChunks(for: clip.sampleCount))
                 let counter = EmbeddingBatchCounter()
 
-                let embedderWorkerCount = concurrentEmbedderWorkers ?? min(8, max(2, Int(clipSeconds / 30.0)))
+                // At least one: the embedders are what give budget slots back, so with none the chunker would
+                // fill the budget and wait forever.
+                let embedderWorkerCount = max(1, concurrentEmbedderWorkers ?? min(8, max(2, Int(clipSeconds / 30.0))))
                 self.timings.numberOfEmbedderWorkers = embedderWorkerCount
 
                 // One slot per worker: every worker can be busy, and no more
